@@ -1,0 +1,83 @@
+namespace blood_ai
+
+@derive(std.Json)
+pub struct Message {
+    pub role: str,
+    pub content: str,
+}
+
+@derive(std.Json)
+pub struct ChatRequest {
+    pub model: str,
+    pub messages: Vec<Message>,
+    pub stream: bool,
+}
+
+@derive(std.Json)
+pub struct Choice {
+    pub message: Message,
+}
+
+@derive(std.Json)
+pub struct ChatResponse {
+    pub choices: Vec<Choice>,
+}
+
+@derive(std.Json)
+pub struct OllamaResponse {
+    pub message: Message,
+}
+
+@derive(Copy)
+pub enum Error {
+    EmptyModel,
+    EmptyMessages,
+    InvalidRole,
+    MissingChoice,
+}
+
+// OpenAI-compatible /v1/chat/completions and Ollama /api/chat share
+// this non-streaming request subset. Authentication and transport are caller-owned.
+pub fn encode_request(model: str, messages: [Message]) -> str fails { Error } {
+    if model.trim().is_empty() { fail .EmptyModel }
+    if messages.is_empty() { fail .EmptyMessages }
+    for m in messages {
+        if m.role != "system" && m.role != "user" && m.role != "assistant" {
+            fail .InvalidRole
+        }
+    }
+    std.json.encode(ChatRequest { model: model.clone(), messages: messages.to_vec(), stream: false })
+}
+
+pub fn decode_openai(body: str) -> str fails { std.json.Bad, Error } {
+    let response = std.json.decode<ChatResponse>(body)?
+    if response.choices.is_empty() { fail .MissingChoice }
+    let message = response.choices[0].message
+    if message.role != "assistant" { fail .InvalidRole }
+    message.content.clone()
+}
+
+pub fn decode_ollama(body: str) -> str fails { std.json.Bad, Error } {
+    let response = std.json.decode<OllamaResponse>(body)?
+    if response.message.role != "assistant" { fail .InvalidRole }
+    response.message.content.clone()
+}
+test "request round trip escapes user input" {
+    let body = encode_request("local-model", [Message { role: "user", content: "hello \"world\"\n" }])?
+    let request = std.json.decode<ChatRequest>(body)?
+    assert request.messages[0].content == "hello \"world\"\n"
+    assert !request.stream
+}
+test "openai response" {
+    assert decode_openai("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"hello\"}}]}")? == "hello"
+}
+test "ollama response" {
+    assert decode_ollama("{\"message\":{\"role\":\"assistant\",\"content\":\"hello\"}}")? == "hello"
+}
+test "missing choices rejected" {
+    let response: Option<str> = try decode_openai("{\"choices\":[]}")
+    assert response.is_none()
+}
+test "invalid request role rejected" {
+    assert (try encode_request("model", [Message { role: "tool", content: "x" }])).is_err()
+}
