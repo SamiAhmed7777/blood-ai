@@ -1,0 +1,135 @@
+namespace blood_ai
+
+fn catalog() -> Vec<Tool> {
+    let params = Vec.new<Parameter>()
+    params.push(Parameter { name: "city", kind: .Text, required: true })
+    params.push(Parameter { name: "days", kind: .Integer, required: false })
+    let tools = Vec.new<Tool>()
+    tools.push(Tool { name: "forecast", description: "Read forecast", parameters: params })
+    tools
+}
+
+fn prompt() -> Message { Message { role: "user", content: "Compare cities" } }
+
+fn pair() -> str {
+    r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"forecast","arguments":"{\"city\":\"Long Beach\",\"days\":2}"}},{"id":"b","type":"function","function":{"name":"forecast","arguments":"{\"city\":\"Paris\"}"}}]}}]}"#
+}
+
+test "OpenAI multi-call replay pairs reversed replies by id" {
+    let turn = decode_turn(.OpenAI, pair(), catalog())?
+    assert turn.calls.len() == 2
+    let results = Vec.new<ToolResult>()
+    results.push(ToolResult { id: "b", content: "rain" })
+    results.push(ToolResult { id: "a", content: "sun" })
+    let body = encode_tools(.OpenAI, "local", [prompt()], catalog(), [Round { turn, results }])?
+    let req = std.json.Value.parse(body)?
+    let schema = req.get("tools")?.at(0)?.get("function")?.get("parameters")?
+    assert schema.get("required")?.len() == 1
+    assert field(schema.get("properties")?.get("days")?, "type")? == "integer"
+    let msgs = req.get("messages")?
+    assert msgs.len() == 4
+    let first = msgs.at(1)?.get("tool_calls")?.at(0)?
+    assert field(first, "id")? == "a"
+    assert first.get("function")?.get("arguments")?.is_str()
+    assert field(msgs.at(2)?, "tool_call_id")? == "a"
+    assert field(msgs.at(2)?, "content")? == "sun"
+    assert field(msgs.at(3)?, "tool_call_id")? == "b"
+}
+
+test "Ollama object arguments and named result" {
+    let body = r#"{"message":{"role":"assistant","content":"checking","tool_calls":[{"function":{"name":"forecast","arguments":{"city":"Paris"}}}]}}"#
+    let turn = decode_turn(.Ollama, body, catalog())?
+    assert turn.content == "checking"
+    assert turn.calls[0].id == "ollama-0"
+    let results = Vec.new<ToolResult>()
+    results.push(ToolResult { id: "ollama-0", content: "rain" })
+    let req = encode_tools(.Ollama, "local", [prompt()], catalog(), [Round { turn, results }])?
+    let msgs = std.json.Value.parse(req)?.get("messages")?
+    assert msgs.at(1)?.get("tool_calls")?.at(0)?.get("function")?.get("arguments")?.is_object()
+    assert field(msgs.at(2)?, "tool_name")? == "forecast"
+    assert field(msgs.at(2)?, "role")? == "tool"
+}
+
+test "OpenAI missing blank and repeated IDs reject the entire turn" {
+    for replacement in ["", r#""id":" ","#, r#""id":"a","#] {
+        let body = pair().replace(r#""id":"b","#, replacement)
+        assert rejected(.OpenAI, body)
+    }
+}
+
+test "malformed or incorrectly encoded OpenAI arguments" {
+    for bad in [r#""{" "#, r#""[]""#, "{}", "null", r#""{} trailing""#] {
+        let body = pair().replace(r#""{\"city\":\"Paris\"}""#, bad)
+        assert rejected(.OpenAI, body)
+    }
+}
+
+test "unsupported function in second slot prevents partial dispatch" {
+    let body = pair().replace(r#""name":"forecast","arguments":"{\"city\":\"Paris"#, r#""name":"shell","arguments":"{\"city\":\"Paris"#)
+    assert rejected(.OpenAI, body)
+    assert rejected(.OpenAI, pair().replace("function\"", "custom\""))
+}
+
+test "Ollama rejects malformed shapes duplicate keys and schema violations" {
+    let template = r#"{"message":{"role":"assistant","tool_calls":[{"function":{"name":"forecast","arguments":ARGS}}]}}"#
+    for bad in ["null", "[]", "{}", r#""{}""#, r#"{"city":true}"#, r#"{"city":"A","days":1.5}"#, r#"{"city":"A","city":"B"}"#, r#"{"city":"A","cmd":"x"}"#] {
+        assert rejected(.Ollama, template.replace("ARGS", bad))
+    }
+    let good = template.replace("ARGS", r#"{"city":"A"}"#)
+    assert decode_turn(.Ollama, good, catalog())?.calls.len() == 1
+    assert rejected(.Ollama, good.replace("forecast", "shell"))
+}
+
+test "duplicate or unpaired results never serialize" {
+    for id in ["a", "unknown", ""] {
+        let turn = decode_turn(.OpenAI, pair(), catalog())?
+        let results = Vec.new<ToolResult>()
+        results.push(ToolResult { id: "a", content: "first" })
+        results.push(ToolResult { id: id.clone(), content: "second" })
+        let encoded: Option<str> = try encode_tools(.OpenAI, "local", [prompt()], catalog(), [Round { turn, results }])
+        assert encoded.is_none()
+    }
+}
+
+test "plain assistant text remains available with tools enabled" {
+    let body = r#"{"message":{"role":"assistant","content":"done"}}"#
+    assert decode_turn(.Ollama, body, catalog())?.content == decode_ollama(body)?
+    let openai = r#"{"choices":[{"message":{"role":"assistant","content":"done"}}]}"#
+    assert decode_turn(.OpenAI, openai, catalog())?.content == decode_openai(openai)?
+    let initial = encode_tools(.OpenAI, "local", [prompt()], catalog(), [])?
+    assert std.json.Value.parse(initial)?.get("tools")?.len() == 1
+}
+
+fn rejected(provider: Provider, body: str) -> bool {
+    let turn: Option<Turn> = try decode_turn(provider, body, catalog())
+    turn.is_none()
+}
+
+test "Ollama repeated names keep order across multiple rounds" {
+    let body = r#"{"message":{"role":"assistant","tool_calls":[{"function":{"name":"forecast","arguments":{"city":"A"}}},{"id":"explicit","function":{"name":"forecast","arguments":{"city":"B"}}}]}}"#
+    let rounds = Vec.new<Round>()
+    for city in ["A", "C"] {
+        let turn = decode_turn(.Ollama, body.replace("A", city), catalog())?
+        let results = Vec.new<ToolResult>()
+        results.push(ToolResult { id: "explicit", content: "B" })
+        results.push(ToolResult { id: "ollama-0", content: city.clone() })
+        rounds.push(Round { turn, results })
+    }
+    let req = encode_tools(.Ollama, "local", [prompt()], catalog(), rounds)?
+    let messages = std.json.Value.parse(req)?.get("messages")?
+    assert messages.len() == 7
+    assert field(messages.at(2)?, "content")? == "A"
+    assert field(messages.at(3)?, "content")? == "B"
+    assert field(messages.at(5)?, "content")? == "C"
+}
+
+test "duplicate definitions and missing results are invalid" {
+    let tools = catalog()
+    tools.push(Tool { name: "forecast", description: "", parameters: Vec.new<Parameter>() })
+    let bad: Option<str> = try encode_tools(.OpenAI, "local", [prompt()], tools, [])
+    assert bad.is_none()
+    let turn = decode_turn(.OpenAI, pair(), catalog())?
+    let round = Round { turn, results: Vec.new<ToolResult>() }
+    let missing: Option<str> = try encode_tools(.OpenAI, "local", [prompt()], catalog(), [round])
+    assert missing.is_none()
+}

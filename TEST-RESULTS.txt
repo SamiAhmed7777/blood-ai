@@ -1,4 +1,14 @@
+Offline verification on Linux x86_64
+Base 93e977d30abd5ce959c500d0544b8b4d038d92a9 (5 original VM tests passed)
 blood 0.0.27 (#b574eb11, store vintage #b6a0044a)
+
+blood check
 ok: check
+blood lint
 ok: 0 lint findings
-ok listed=0 picked=5 executed=5 passed=5 failed=0 skipped=0 refused=0
+blood test --engine vm
+ok listed=0 picked=16 executed=16 passed=16 failed=0 skipped=0 refused=0
+blood test (native, Debian Clang 19.1.7)
+ok listed=0 picked=16 executed=16 passed=16 failed=0 skipped=0 refused=0
+
+All provider and MCP responses are offline fixtures.

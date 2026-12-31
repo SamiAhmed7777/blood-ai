@@ -39,6 +39,11 @@ pub enum Error {
 // OpenAI-compatible /v1/chat/completions and Ollama /api/chat share
 // this non-streaming request subset. Authentication and transport are caller-owned.
 pub fn encode_request(model: str, messages: [Message]) -> str fails { Error } {
+    validate_history(model, messages)?
+    std.json.encode(ChatRequest { model: model.clone(), messages: messages.to_vec(), stream: false })
+}
+
+fn validate_history(model: str, messages: [Message]) fails { Error } {
     if model.trim().is_empty() { fail .EmptyModel }
     if messages.is_empty() { fail .EmptyMessages }
     for m in messages {
@@ -46,7 +51,6 @@ pub fn encode_request(model: str, messages: [Message]) -> str fails { Error } {
             fail .InvalidRole
         }
     }
-    std.json.encode(ChatRequest { model: model.clone(), messages: messages.to_vec(), stream: false })
 }
 
 pub fn decode_openai(body: str) -> str fails { std.json.Bad, Error } {

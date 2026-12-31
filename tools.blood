@@ -1,0 +1,241 @@
+namespace blood_ai
+
+@derive(Copy, std.Eq)
+pub enum Provider { OpenAI, Ollama }
+
+@derive(Copy)
+pub enum ToolError {
+    InvalidDefinition, InvalidMessage, InvalidId, UnsupportedTool,
+    InvalidArguments, InvalidResults, DuplicateKey,
+}
+
+@derive(Copy)
+pub enum Kind { Text, Integer, Number, Boolean }
+
+pub struct Parameter {
+    pub name: str,
+    pub kind: Kind,
+    pub required: bool,
+}
+
+pub struct Tool {
+    pub name: str,
+    pub description: str,
+    pub parameters: Vec<Parameter>,
+}
+
+pub struct Call {
+    pub id: str,
+    pub name: str,
+    pub arguments: std.json.Value,
+}
+
+pub struct Turn {
+    pub content: str,
+    pub calls: Vec<Call>,
+}
+
+pub struct ToolResult {
+    pub id: str,
+    pub content: str,
+}
+
+fn string(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+fn unique(v: std.json.Value) fails { ToolError } {
+    if v is .Object { keys, values } {
+        let seen = Set.new<str>()
+        for i in 0..v.len() {
+            if !seen.insert(keys.get(i).clone()) { fail .DuplicateKey }
+            unique(values.get(i))?
+        }
+    }
+    if v is .List { items } {
+        for i in 0..items.len() { unique(items.get(i))? }
+    }
+}
+
+fn definitions(tools: [Tool]) -> Vec<std.json.Value> fails { ToolError } {
+    let out = Vec.new<std.json.Value>()
+    let names = Set.new<str>()
+    for tool in tools {
+        if tool.name.trim().is_empty() || !names.insert(tool.name.clone()) { fail .InvalidDefinition }
+        let props = std.json.object()
+        let required = Vec.new<std.json.Value>()
+        let fields = Set.new<str>()
+        for p in tool.parameters {
+            if p.name.trim().is_empty() || !fields.insert(p.name.clone()) { fail .InvalidDefinition }
+            let spec = std.json.object()
+            spec.push("type", string(match p.kind {
+                .Text => "string", .Integer => "integer", .Number => "number", .Boolean => "boolean",
+            }))
+            props.push(p.name, spec.finish())
+            if p.required { required.push(string(p.name)) }
+        }
+        let schema = std.json.object()
+        schema.push("type", string("object"))
+        schema.push("properties", props.finish())
+        schema.push("additionalProperties", .Bool { value: false })
+        schema.push("required", .List { items: required.items })
+        let f = std.json.object()
+        f.push("name", string(tool.name))
+        f.push("description", string(tool.description))
+        f.push("parameters", schema.finish())
+        let d = std.json.object()
+        d.push("type", string("function"))
+        d.push("function", f.finish())
+        out.push(d.finish())
+    }
+    out
+}
+
+fn validate(call: Call, tools: [Tool]) fails { ToolError } {
+    if call.id.trim().is_empty() { fail .InvalidId }
+    let args = call.arguments
+    if !args.is_object() { fail .InvalidArguments }
+    unique(args)?
+    for tool in tools {
+        if tool.name == call.name {
+            let count: u64 = 0
+            for p in tool.parameters {
+                if args.get_view(p.name) is .Some(value) {
+                    let ok = match p.kind {
+                        .Text => value.is_str(),
+                        .Integer => value.as_i64().is_some(),
+                        .Number => value.is_number(),
+                        .Boolean => value.is_bool(),
+                    }
+                    if !ok { fail .InvalidArguments }
+                    count = count + 1
+                } else if p.required { fail .InvalidArguments }
+            }
+            if count != args.len() { fail .InvalidArguments }
+            return
+        }
+    }
+    fail .UnsupportedTool
+}
+
+fn field(v: std.json.Value, key: str) -> str fails { ToolError } {
+    if v.get_view(key) is .Some(x) {
+        if x.as_str() is .Some(s) { return s }
+    }
+    fail .InvalidMessage
+}
+
+fn read_call(provider: Provider, raw: std.json.Value, index: u64, tools: [Tool]) -> Call fails { ToolError, std.json.Bad, std.NotFound } {
+    let id = "ollama-$index"
+    if raw.get_view("id").is_some() {
+        id = field(raw, "id")?
+    } else if provider == .OpenAI { fail .InvalidId }
+    if provider == .OpenAI || raw.get_view("type").is_some() {
+        if field(raw, "type")? != "function" { fail .UnsupportedTool }
+    }
+    let f = raw.get("function")?
+    let args = if provider == .OpenAI {
+        std.json.Value.parse(field(f, "arguments")?)?
+    } else { f.get("arguments")? }
+    let call = Call { id, name: field(f, "name")?, arguments: args }
+    validate(call, tools)?
+    call
+}
+
+// A failing call rejects the entire batch before the caller can dispatch any part.
+pub fn decode_turn(provider: Provider, body: str, tools: [Tool]) -> Turn fails { ToolError, std.json.Bad, std.NotFound, Error } {
+    let _ = definitions(tools)?
+    let root = std.json.Value.parse(body)?
+    unique(root)?
+    let envelope = if provider == .OpenAI {
+        let choices = root.get("choices")?
+        if !choices.is_array() || choices.len() == 0 { fail .MissingChoice }
+        choices.at(0)?
+    } else { root.clone() }
+    let msg = envelope.get("message")?
+    if field(msg, "role")? != "assistant" { fail .InvalidRole }
+    let calls = Vec.new<Call>()
+    let ids = Set.new<str>()
+    if msg.get_view("tool_calls") is .Some(batch) {
+        if !batch.is_array() && !batch.is_null() { fail .InvalidMessage }
+        for i in 0..batch.len() {
+            let call = read_call(provider, batch.at(i)?, i, tools)?
+            if !ids.insert(call.id.clone()) { fail .InvalidId }
+            calls.push(call)
+        }
+    }
+    let content = ""
+    if msg.get_view("content") is .Some(v) {
+        if !v.is_null() { content = field(msg, "content")? }
+        else if calls.is_empty() { fail .InvalidMessage }
+    } else if calls.is_empty() { fail .InvalidMessage }
+    Turn { content, calls }
+}
+
+pub struct Round {
+    pub turn: Turn,
+    pub results: Vec<ToolResult>,
+}
+
+fn wire_call(provider: Provider, call: Call) -> std.json.Value {
+    let f = std.json.object()
+    f.push("name", string(call.name))
+    let obj = std.json.object()
+    if provider == .OpenAI {
+        obj.push("id", string(call.id))
+        obj.push("type", string("function"))
+        f.push("arguments", string(call.arguments.encode()))
+    } else {
+        f.push("arguments", call.arguments)
+    }
+    obj.push("function", f.finish())
+    obj.finish()
+}
+
+fn append_round(mut messages: Vec<std.json.Value>, provider: Provider, round: Round, tools: [Tool]) fails { ToolError } {
+    let turn = round.turn
+    if turn.calls.is_empty() || round.results.len() != turn.calls.len() { fail .InvalidResults }
+    let batch = Vec.new<std.json.Value>()
+    let ids = Set.new<str>()
+    for call in turn.calls {
+        validate(call, tools)?
+        if !ids.insert(call.id.clone()) { fail .InvalidId }
+        batch.push(wire_call(provider, call))
+    }
+    let msg = std.json.object()
+    msg.push("role", string("assistant"))
+    msg.push("content", string(turn.content))
+    msg.push("tool_calls", .List { items: batch.items })
+    messages.push(msg.finish())
+    // Emit in call order, including repeated Ollama tool names.
+    for call in turn.calls {
+        for result in round.results {
+            if result.id == call.id {
+                let reply = std.json.object()
+                reply.push("role", string("tool"))
+                reply.push("content", string(result.content))
+                if provider == .OpenAI { reply.push("tool_call_id", string(call.id)) }
+                else { reply.push("tool_name", string(call.name)) }
+                messages.push(reply.finish())
+                break
+            }
+        } else { fail .InvalidResults }
+    }
+}
+
+pub fn encode_tools(provider: Provider, model: str, history: [Message], tools: [Tool], rounds: [Round]) -> str fails { Error, ToolError } {
+    validate_history(model, history)?
+    let messages = Vec.new<std.json.Value>()
+    for m in history {
+        let msg = std.json.object()
+        msg.push("role", string(m.role))
+        msg.push("content", string(m.content))
+        messages.push(msg.finish())
+    }
+    let defs = definitions(tools)?
+    for round in rounds { append_round(mut messages, provider, round, tools)? }
+    let request = std.json.object()
+    request.push("model", string(model))
+    request.push("stream", .Bool { value: false })
+    request.push("messages", .List { items: messages.items })
+    if !defs.is_empty() { request.push("tools", .List { items: defs.items }) }
+    request.finish().encode()
+}
