@@ -1,0 +1,47 @@
+namespace blood_ai
+
+// Local policy chooses the destination and tool. Only an approved request
+// may leave this function. The host owns the initialized MCP connection.
+fn prepare_forecast(call: Call, approved: bool, rpc_id: str) -> str fails { ToolError } {
+    if !approved || call.name != "forecast" { fail .UnsupportedTool }
+    if rpc_id.trim().is_empty() { fail .InvalidId }
+    validate(call, catalog())?
+    let params = std.json.object()
+    params.push("name", string("forecast"))
+    params.push("arguments", call.arguments)
+    let rpc = std.json.object()
+    rpc.push("jsonrpc", string("2.0"))
+    rpc.push("id", string(rpc_id))
+    rpc.push("method", string("tools/call"))
+    rpc.push("params", params.finish())
+    rpc.finish().encode()
+}
+
+// Supply the original Call and RPC id from the host's pending request table.
+fn forecast_result(call: Call, rpc_id: str, body: str) -> ToolResult fails { std.json.Bad, ToolError, std.NotFound } {
+    let reply = std.json.Value.parse(body)?
+    unique(reply)?
+    if field(reply, "jsonrpc")? != "2.0" || field(reply, "id")? != rpc_id || reply.get_view("error").is_some() {
+        fail .InvalidResults
+    }
+    let result = reply.get("result")?
+    if !result.get("content")?.is_array() { fail .InvalidResults }
+    ToolResult { id: call.id.clone(), content: result.encode() }
+}
+
+test "MCP forecast adapter requires approval and correlates the response" {
+    let body = r#"{"message":{"role":"assistant","tool_calls":[{"function":{"name":"forecast","arguments":{"city":"Paris"}}}]}}"#
+    let turn = decode_turn(.Ollama, body, catalog())?
+    let call = turn.calls[0]
+    assert (try prepare_forecast(call, false, "rpc-9")).is_err()
+    let outgoing = std.json.Value.parse(prepare_forecast(call, true, "rpc-9")?)?
+    assert field(outgoing, "method")? == "tools/call"
+    assert field(outgoing.get("params")?.get("arguments")?, "city")? == "Paris"
+    let response = r#"{"jsonrpc":"2.0","id":"rpc-9","result":{"content":[{"type":"text","text":"rain"}]}}"#
+    let wrong: Option<ToolResult> = try forecast_result(call, "rpc-8", response)
+    assert wrong.is_none()
+    let results = Vec.new<ToolResult>()
+    results.push(forecast_result(call, "rpc-9", response)?)
+    let next = encode_tools(.Ollama, "local", [prompt()], catalog(), [Round { turn, results }])?
+    assert field(std.json.Value.parse(next)?.get("messages")?.at(2)?, "content")?.contains("rain")
+}
